@@ -11,7 +11,7 @@ import secrets as secrets_module
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.7.0")
+app = FastAPI(title="eMart IT Chatbot API", version="2.7.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -196,11 +196,22 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.7.0"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.7.1"}
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "healthy"}
+    """Checked every 5 minutes by UptimeRobot.
+    It also reads one row from the database, which keeps the Supabase free plan
+    from pausing for inactivity. If the database can't be reached, it answers 503
+    so UptimeRobot emails you."""
+    from fastapi.responses import JSONResponse
+    try:
+        from database import get_supabase_client
+        get_supabase_client().table("clients").select("id").limit(1).execute()
+        return {"status": "healthy", "database": "ok"}
+    except Exception as e:
+        print(f"Health check: database not reachable: {e}")
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "unreachable"})
 
 def _auth_rows_by_email(supabase, email: str) -> list:
     """Login rows for this email, ignoring capital letters (Iqbal@Gmail.com == iqbal@gmail.com)."""
