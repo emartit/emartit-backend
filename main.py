@@ -12,7 +12,7 @@ from ai_client import AIError
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.8.0")
+app = FastAPI(title="eMart IT Chatbot API", version="2.8.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -39,6 +39,12 @@ app.include_router(knowledge_router)
 # ============================================
 from inbox import router as inbox_router
 app.include_router(inbox_router)
+
+# ============================================
+# AI ACCOUNT (Plan A: client's own Anthropic key)
+# ============================================
+from ai_keys import router as ai_keys_router
+app.include_router(ai_keys_router)
 
 @app.on_event("startup")
 async def start_inbox_worker():
@@ -197,7 +203,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.8.0"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.8.1"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -692,6 +698,8 @@ def admin_get_all_clients(x_admin_token: str = None):
                 "email": client.get("email", ""),
                 "status": "active" if client.get("is_active", True) else "inactive",
                 "account_type": client.get("account_type", "paid"),
+                "paid_plan": client.get("paid_plan") or "",
+                "setup_paid": bool(client.get("setup_paid")),
                 "trial_end": client.get("trial_end", None),
                 "trial_conversation_limit": client.get("trial_conversation_limit", 10),
                 "trial_conversations_used": client.get("trial_conversations_used", 0),
