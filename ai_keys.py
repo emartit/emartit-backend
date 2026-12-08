@@ -81,6 +81,10 @@ class KeyBody(BaseModel):
     api_key: str
 
 
+class RequestBody(BaseModel):
+    plan: str                            # "own_key" (Plan A) or "pay_per_use" (Plan B)
+
+
 class PlanBody(BaseModel):
     paid_plan: Optional[str] = None      # "own_key", "pay_per_use" or "" (not set)
     setup_paid: Optional[bool] = None
@@ -144,6 +148,68 @@ def _plan_label(row: dict) -> str:
     return PLAN_LABELS.get(row.get("paid_plan") or "", "Plan B: Pay per use")
 
 
+# ---------------------------------------------------------------
+# Upgrade requests: the client asks, eMart IT invoices, then activates by hand
+# ---------------------------------------------------------------
+REQUEST_LABELS = {"own_key": "Plan A: Own Claude account", "pay_per_use": "Plan B: Pay per use"}
+
+
+def _request_fee(row: dict, plan: str) -> float:
+    p = pricing()
+    if plan == "pay_per_use":
+        return p["plan_b_setup"]
+    # Plan A: a paying Plan B client only pays the difference
+    if row.get("account_type") == "paid":
+        return p["plan_a_switch"]
+    return p["plan_a_setup"]
+
+
+def _notify_ghl_upgrade(row: dict, plan: str, fee: float, source: str):
+    """Sends the request to GHL (Railway variable GHL_UPGRADE_WEBHOOK). Runs in the background."""
+    url = (os.environ.get("GHL_UPGRADE_WEBHOOK") or "").strip()
+    if not url:
+        print("GHL_UPGRADE_WEBHOOK is not set: upgrade request saved, but no GHL notification sent.")
+        return
+    payload = {
+        "event": "upgrade_requested",
+        "client_id": str(row.get("id")),
+        "business_name": row.get("business_name") or "",
+        "email": row.get("email") or "",
+        "current_plan": _plan_label(row),
+        "requested_plan": plan,
+        "requested_plan_label": REQUEST_LABELS.get(plan, plan),
+        "setup_fee": fee,
+        "setup_fee_text": f"${fee:,.0f}" if float(fee).is_integer() else f"${fee:,.2f}",
+        "source": source,
+        "requested_at": _now(),
+    }
+
+    def _send():
+        try:
+            import httpx
+            httpx.post(url, json=payload, timeout=10)
+        except Exception as e:
+            print(f"GHL upgrade webhook error (non-fatal): {e}")
+
+    import threading
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def _save_request(row: dict, plan: str, source: str) -> bool:
+    """Saves the request. Returns False if the same request is already waiting (no duplicate emails)."""
+    if row.get("plan_request") == plan:
+        return False
+    fee = _request_fee(row, plan)
+    _sb().table("clients").update({
+        "plan_request": plan,
+        "plan_request_at": _now(),
+        "plan_request_fee": fee,
+    }).eq("id", row["id"]).execute()
+    row.update({"plan_request": plan, "plan_request_fee": fee})
+    _notify_ghl_upgrade(row, plan, fee, source)
+    return True
+
+
 def _status(client_id: str) -> dict:
     row = _client_row(client_id)
     key = _key_row(client_id)
@@ -172,6 +238,12 @@ def _status(client_id: str) -> dict:
         "needs_attention": own and not (connected and status == "ok"),
         "pricing": pricing(),
         "chats_this_month": _chats_this_month(client_id),
+        "request": ({
+            "plan": row.get("plan_request"),
+            "label": REQUEST_LABELS.get(row.get("plan_request"), row.get("plan_request")),
+            "fee": row.get("plan_request_fee"),
+            "at": row.get("plan_request_at"),
+        } if row.get("plan_request") else None),
     }
 
 
@@ -229,7 +301,13 @@ def connect_key(client_id: str, body: KeyBody,
     else:
         sb.table("client_ai_keys").insert(data).execute()
     _log(who, "connected AI key", client_id, "••••" + api_key[-4:])
-    return {"success": True, **_status(client_id)}
+    requested = False
+    if who == "client":
+        row = _client_row(client_id)
+        if not uses_own_key(row):
+            # Connecting a key = asking for Plan A. Nothing switches until eMart IT confirms payment.
+            requested = _save_request(row, "own_key", "key_connected")
+    return {"success": True, "upgrade_requested": requested, **_status(client_id)}
 
 
 @router.post("/{client_id}/test")
@@ -267,6 +345,65 @@ def disconnect_key(client_id: str,
     return {"success": True, **_status(client_id)}
 
 
+@router.post("/{client_id}/request")
+def request_upgrade(client_id: str, body: RequestBody,
+                    x_client_token: Optional[str] = Header(None),
+                    x_admin_token: Optional[str] = Header(None)):
+    """Client asks for Plan A or Plan B. eMart IT is notified (admin panel + GHL) and sends the invoice."""
+    _who(client_id, x_client_token, x_admin_token)
+    plan = (body.plan or "").strip()
+    if plan not in REQUEST_LABELS:
+        raise HTTPException(status_code=400, detail="Unknown plan.")
+    row = _client_row(client_id)
+    if plan == "own_key" and uses_own_key(row):
+        raise HTTPException(status_code=400, detail="You are already on Plan A.")
+    if plan == "pay_per_use" and row.get("account_type") == "paid":
+        raise HTTPException(status_code=400, detail="You are already on a paid plan.")
+    _save_request(row, plan, "button")
+    return {"success": True, **_status(client_id)}
+
+
+@router.post("/{client_id}/approve")
+def approve_upgrade(client_id: str, x_admin_token: Optional[str] = Header(None)):
+    """Admin only, after the payment has arrived: activates the requested plan in one step."""
+    from security import is_admin
+    _check_id(client_id)
+    if not is_admin(x_admin_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    row = _client_row(client_id)
+    plan = row.get("plan_request")
+    if plan not in REQUEST_LABELS:
+        raise HTTPException(status_code=400, detail="This client has no upgrade request waiting.")
+    _sb().table("clients").update({
+        "account_type": "paid",
+        "is_active": True,
+        "paid_plan": plan,
+        "setup_paid": True,
+        "trial_start": None,
+        "trial_end": None,
+        "plan_request": None,
+        "plan_request_at": None,
+        "plan_request_fee": None,
+    }).eq("id", client_id).execute()
+    _log("admin", "approved upgrade (payment received)", client_id, plan)
+    result = _status(client_id)
+    if result["needs_attention"]:
+        result["warning"] = "Activated. This Plan A client has no working key yet, so the chatbot can't answer until a key is connected."
+    return {"success": True, **result}
+
+
+@router.post("/{client_id}/decline")
+def decline_upgrade(client_id: str, x_admin_token: Optional[str] = Header(None)):
+    from security import is_admin
+    _check_id(client_id)
+    if not is_admin(x_admin_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    _sb().table("clients").update({"plan_request": None, "plan_request_at": None, "plan_request_fee": None})\
+        .eq("id", client_id).execute()
+    _log("admin", "declined upgrade request", client_id)
+    return {"success": True, **_status(client_id)}
+
+
 @router.post("/{client_id}/plan")
 def set_plan(client_id: str, body: PlanBody, x_admin_token: Optional[str] = Header(None)):
     """Admin only: choose Plan A / Plan B and mark the setup fee as paid."""
@@ -289,6 +426,6 @@ def set_plan(client_id: str, body: PlanBody, x_admin_token: Optional[str] = Head
     result = _status(client_id)
     if result["needs_attention"]:
         result["warning"] = "This client is on Plan A but has no working key, so the chatbot can't answer until a key is connected."
-    elif result["paid_plan"] == "own_key" and result["account_type"] != "paid":
-        result["warning"] = "Plan A takes effect once the client is converted to paid. Until then the chatbot runs on the eMart IT key."
+    elif result["paid_plan"] == "own_key" and (result["account_type"] != "paid" or not result["setup_paid"]):
+        result["warning"] = "Plan A switches on only when the account is paid AND \"Setup fee paid\" is ticked. Until then the chatbot runs on the eMart IT key."
     return {"success": True, **result}

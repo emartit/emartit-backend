@@ -103,8 +103,11 @@ def _sb():
 
 
 def uses_own_key(client_row: dict) -> bool:
-    """Plan A = a paid client whose plan is 'own_key'."""
-    return (client_row or {}).get("account_type") == "paid" and (client_row or {}).get("paid_plan") == "own_key"
+    """Plan A is active only when eMart IT has set ALL three (after the payment arrived):
+    account paid + plan 'own_key' + setup fee paid. A client entering a key changes nothing."""
+    row = client_row or {}
+    return (row.get("account_type") == "paid" and row.get("paid_plan") == "own_key"
+            and bool(row.get("setup_paid")))
 
 
 def _master_key() -> str:
