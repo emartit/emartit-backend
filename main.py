@@ -8,10 +8,11 @@ import os
 import uuid
 import hashlib
 import secrets as secrets_module
+from ai_client import AIError
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.7.1")
+app = FastAPI(title="eMart IT Chatbot API", version="2.8.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -196,7 +197,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.7.1"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.8.0"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -328,6 +329,15 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         return ChatResponse(reply=reply, success=True, session_id=session_id)
     except HTTPException:
         raise
+    except AIError as e:
+        # AI key or Anthropic problem (e.g. a Plan A client's key has no credit).
+        # The visitor gets a polite message; the reason goes to the Railway logs.
+        print(f"AI problem in /chat for client {request.client_id}: {e}")
+        return ChatResponse(
+            reply="Sorry, our assistant can't answer right now. Please try again a little later, or contact the business directly.",
+            success=False,
+            session_id=(request.session_id or "").strip()[:64] or str(uuid.uuid4())
+        )
     except Exception as e:
         # Full error goes to the Railway logs only; visitors never see technical details
         print(f"Error in /chat endpoint: {str(e)}")
@@ -831,6 +841,10 @@ def admin_delete_client(client_id: str, x_admin_token: str = None):
         from database import get_supabase_client
         supabase = get_supabase_client()
         supabase.table("client_knowledge").delete().eq("client_id", client_id).execute()
+        try:
+            supabase.table("client_ai_keys").delete().eq("client_id", client_id).execute()
+        except Exception as e:
+            print(f"Key delete (non-fatal): {e}")
         supabase.table("queries").delete().eq("client_id", client_id).execute()
         supabase.table("leads").delete().eq("client_id", client_id).execute()
         supabase.table("chat_sessions").delete().eq("client_id", client_id).execute()

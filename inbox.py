@@ -29,7 +29,7 @@ from pydantic import BaseModel
 
 router = APIRouter()
 
-REVIEW_MODEL = "claude-haiku-4-5-20251001"
+# The AI model is set in ai_client.py (Railway variable AI_MODEL, optional)
 QUIET_MINUTES = 15            # a chat counts as finished after 15 quiet minutes
 WORKER_EVERY_SECONDS = 300    # background check every 5 minutes
 MAX_TRANSCRIPT_CHARS = 30_000
@@ -194,20 +194,18 @@ def _fallback_review(transcript: str, flags: set) -> dict:
     }
 
 
-def review_chat(transcript: str, flags: set) -> dict:
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key or not transcript.strip():
+def review_chat(transcript: str, flags: set, client_id: str = None) -> dict:
+    """Uses the same key as the client's chatbot (Plan A: their own key).
+    If the AI can't be reached, a simple review without AI is used instead."""
+    if not transcript.strip():
         return _fallback_review(transcript, flags)
     hint = f"The chatbot tagged this chat as: {', '.join(sorted(flags))}." if flags else ""
     try:
-        client = anthropic.Anthropic(api_key=api_key)
-        resp = client.messages.create(
-            model=REVIEW_MODEL,
-            max_tokens=500,
-            system=REVIEW_PROMPT,
-            messages=[{"role": "user", "content": f"{hint}\n\nCHAT:\n{transcript}"}],
-        )
-        raw = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
+        from ai_client import ask_claude, reply_text
+        resp = ask_claude(REVIEW_PROMPT,
+                          [{"role": "user", "content": f"{hint}\n\nCHAT:\n{transcript}"}],
+                          500, client_id=client_id)
+        raw = reply_text(resp)
         raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
         start, end = raw.find("{"), raw.rfind("}")
         data = json.loads(raw[start:end + 1])
@@ -231,7 +229,7 @@ def process_session(row: dict):
     client_id = str(row["client_id"])
     flags = set(f for f in (row.get("flags") or "").split(",") if f)
     transcript = _transcript(session_id)
-    review = review_chat(transcript, flags)
+    review = review_chat(transcript, flags, client_id)
 
     name, email, phone = _clip(review.get("name"), 200), _clip(review.get("email"), 320), _clip(review.get("phone"), 50)
     wants = _clip(review.get("wants"), 300)

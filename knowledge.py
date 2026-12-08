@@ -31,7 +31,7 @@ MAX_FILE_BYTES = 5 * 1024 * 1024      # 5 MB upload limit
 MAX_DOC_CHARS = 100_000               # max text kept from one document
 MAX_NOTE_CHARS = 20_000               # max length of a typed note
 MAX_SHEET_INPUT_CHARS = 60_000        # max text sent to Claude when building a sheet
-SHEET_MODEL = "claude-haiku-4-5-20251001"
+# The AI model is set in ai_client.py (Railway variable AI_MODEL, optional)
 ALLOWED_EXTENSIONS = (".pdf", ".docx", ".txt")
 TOKEN_DAYS = 30                       # client login token lifetime
 
@@ -225,7 +225,9 @@ def _fallback_sheet(entries: list) -> str:
     return joined[:8000]
 
 
-def build_sheet(entries: list, business_name: str = "") -> str:
+def build_sheet(entries: list, business_name: str = "", client_id: str = None) -> str:
+    """client_id given: uses that client's key (Plan A: their own key).
+    No client_id (request form, before approval): uses the eMart IT key."""
     if not entries:
         return ""
 
@@ -246,18 +248,11 @@ def build_sheet(entries: list, business_name: str = "") -> str:
 
     material = f"Business name: {business_name or 'not given'}\n\n" + "\n\n".join(blocks)
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        return _fallback_sheet(entries)
     try:
-        client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
-            model=SHEET_MODEL,
-            max_tokens=3000,
-            system=SHEET_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": material}],
-        )
-        sheet = "".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
+        from ai_client import ask_claude, reply_text
+        response = ask_claude(SHEET_SYSTEM_PROMPT, [{"role": "user", "content": material}], 3000,
+                              client_id=client_id, use_master=not client_id)
+        sheet = reply_text(response)
         return sheet or _fallback_sheet(entries)
     except Exception as e:
         print(f"Knowledge sheet error: {e}")
@@ -287,7 +282,7 @@ def rebuild_client_sheet(client_id: str) -> str:
     supabase = _sb()
     client = supabase.table("clients").select("business_name").eq("id", client_id).execute()
     business_name = client.data[0].get("business_name", "") if client.data else ""
-    sheet = build_sheet(_entries(client_id=client_id), business_name)
+    sheet = build_sheet(_entries(client_id=client_id), business_name, client_id=client_id)
     supabase.table("client_settings").update({"knowledge_sheet": sheet}).eq("client_id", client_id).execute()
     return sheet
 

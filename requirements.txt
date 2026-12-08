@@ -7,3 +7,4 @@ supabase==1.2.0
 httpx==0.24.1
 pypdf==4.3.1
 python-docx==1.1.2
+cryptography==43.0.3

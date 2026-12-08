@@ -2,7 +2,7 @@ import os
 import uuid
 import anthropic
 
-CHAT_MODEL = "claude-haiku-4-5-20251001"
+# The AI model is set in ai_client.py (Railway variable AI_MODEL, optional)
 MAX_HISTORY_MESSAGES = 20      # only the last 20 messages are sent to the AI (keeps cost low)
 MAX_MESSAGE_CHARS = 2000       # longest visitor message accepted
 
@@ -157,10 +157,6 @@ async def handle_chat(client_id: str, message: str, history: list,
     session_id groups all messages of one chat together.
     new_conversation=True only for the first message of a chat (used for billing).
     is_preview=True for dashboard test chats: not saved as customer conversations."""
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise Exception("ANTHROPIC_API_KEY is not set")
-
     message = (message or "").strip()[:MAX_MESSAGE_CHARS]
     session_id = session_id or str(uuid.uuid4())
     system_prompt = DEFAULT_SYSTEM_PROMPT + "\n\n" + UNIVERSAL_BASE_PROMPT
@@ -178,13 +174,10 @@ async def handle_chat(client_id: str, message: str, history: list,
     messages = _clean_history(history)
     messages.append({"role": "user", "content": message})
 
-    client = anthropic.AsyncAnthropic(api_key=api_key)
-    response = await client.messages.create(
-        model=CHAT_MODEL,
-        max_tokens=600,
-        system=system_prompt,
-        messages=messages
-    )
+    # Trial / Plan B use the eMart IT key; Plan A uses the client's own key (never the master key).
+    # Key problems raise ai_client.AIError, which /chat turns into a polite message for the visitor.
+    from ai_client import ask_claude_async
+    response = await ask_claude_async(system_prompt, messages, 600, client_id=client_id)
 
     reply = "".join(
         block.text for block in response.content if getattr(block, "type", "") == "text"

@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/demo", tags=["Live Demo"])
 
-MODEL = "claude-haiku-4-5-20251001"
+# The AI model is set in ai_client.py (Railway variable AI_MODEL, optional)
 MAX_USER_MESSAGES = 10            # questions per demo
 MAX_STARTS_PER_IP_PER_DAY = 5     # demo sign-ups from one visitor per day
 MAX_CHATS_PER_IP_PER_DAY = 40     # demo questions from one visitor per day
@@ -384,18 +384,13 @@ def demo_chat(req: DemoChatRequest, request: Request):
     _rate_limit("chat:" + _visitor_ip(request), MAX_CHATS_PER_IP_PER_DAY,
                 "You've reached today's demo limit. Request a free trial to keep testing.")
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=503, detail="The demo is not available right now. Please try again later.")
-
     try:
-        client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=300,
-            system=_build_prompt(session["business_name"], session["business_type"], session["description"]),
-            messages=[{"role": m.role, "content": m.content} for m in req.messages],
-        )
+        # The live demo always runs on the eMart IT master key.
+        from ai_client import ask_claude
+        response = ask_claude(
+            _build_prompt(session["business_name"], session["business_type"], session["description"]),
+            [{"role": m.role, "content": m.content} for m in req.messages],
+            300, use_master=True)
     except Exception as e:
         print(f"Demo AI error: {e}")
         raise HTTPException(status_code=503, detail="The demo is busy right now. Please try again in a minute.")
