@@ -11,6 +11,7 @@ Sign-in is sent in request headers (not in the web address):
   X-Admin-Token   = the admin token
 The full key is never returned, logged or shown again by any endpoint.
 """
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -41,6 +42,37 @@ PLAN_LABELS = {
     "own_key": "Plan A: Own Claude account",
     "pay_per_use": "Plan B: Pay per use",
 }
+
+def _money(name: str, default: float) -> float:
+    try:
+        return round(float(os.environ.get(name, default)), 4)
+    except (TypeError, ValueError):
+        return default
+
+
+def pricing() -> dict:
+    """Prices shown to clients (USD). Change them in Railway Variables, no code needed."""
+    return {
+        "plan_b_per_chat": _money("PLAN_B_PRICE_PER_CHAT", 0.06),
+        "plan_b_minimum": _money("PLAN_B_MONTHLY_MINIMUM", 10),
+        "plan_b_setup": _money("PLAN_B_SETUP_FEE", 500),     # trial -> Plan B
+        "plan_a_setup": _money("PLAN_A_SETUP_FEE", 1000),    # new client straight to Plan A
+        "plan_a_switch": _money("PLAN_A_SWITCH_FEE", 500),   # Plan B -> Plan A: pays the difference
+        "plan_a_monthly": _money("PLAN_A_MONTHLY_FEE", 0),   # 0 = no monthly fee (decided 08/12/2026)
+        "ai_cost_per_chat": _money("EST_AI_COST_PER_CHAT", 0.02),
+    }
+
+
+def _chats_this_month(client_id: str) -> int:
+    try:
+        now = datetime.now()
+        res = _sb().table("usage").select("conversation_count").eq("client_id", str(client_id))\
+            .eq("month", now.month).eq("year", now.year).execute()
+        return sum(int(r.get("conversation_count") or 0) for r in (res.data or []))
+    except Exception as e:
+        print(f"Usage read (non-fatal): {e}")
+        return 0
+
 
 KEY_PATTERN = re.compile(r"^sk-ant-[A-Za-z0-9_\-]{10,300}$")
 
@@ -138,6 +170,8 @@ def _status(client_id: str) -> dict:
         },
         # Plan A client whose chatbot can't answer right now
         "needs_attention": own and not (connected and status == "ok"),
+        "pricing": pricing(),
+        "chats_this_month": _chats_this_month(client_id),
     }
 
 

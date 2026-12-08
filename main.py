@@ -12,7 +12,7 @@ from ai_client import AIError
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.8.1")
+app = FastAPI(title="eMart IT Chatbot API", version="2.8.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -203,7 +203,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.8.1"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.8.2"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
