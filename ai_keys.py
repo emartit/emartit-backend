@@ -236,6 +236,7 @@ def _status(client_id: str) -> dict:
         },
         # Plan A client whose chatbot can't answer right now
         "needs_attention": own and not (connected and status == "ok"),
+        "editing_locked": (row.get("account_type") or "paid") != "paid",
         "pricing": pricing(),
         "chats_this_month": _chats_this_month(client_id),
         "request": ({

@@ -497,6 +497,8 @@ def client_get_knowledge(token: str = None):
 @router.post("/client/knowledge")
 def client_add_note(body: NoteBody, token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _rate_limit("client-change:" + client_id, limit=40, window_seconds=3600)
     _check_note(body)
     save_entry(body.content, "note", title=body.title or "Note", client_id=client_id)
@@ -507,6 +509,8 @@ def client_add_note(body: NoteBody, token: str = None):
 @router.post("/client/knowledge/upload")
 def client_upload(body: FileBody, token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _rate_limit("client-change:" + client_id, limit=40, window_seconds=3600)
     text = extract_text(body.file_name, decode_file_data(body.file_data))
     save_entry(text, "upload", title=body.file_name, file_name=body.file_name, client_id=client_id)
@@ -517,6 +521,8 @@ def client_upload(body: FileBody, token: str = None):
 @router.put("/client/knowledge/{entry_id}")
 def client_update_entry(entry_id: str, body: EntryUpdate, token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _rate_limit("client-change:" + client_id, limit=40, window_seconds=3600)
     entry = _get_entry(entry_id)
     if str(entry.get("client_id")) != str(client_id):
@@ -529,6 +535,8 @@ def client_update_entry(entry_id: str, body: EntryUpdate, token: str = None):
 @router.delete("/client/knowledge/{entry_id}")
 def client_delete_entry(entry_id: str, token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _rate_limit("client-change:" + client_id, limit=40, window_seconds=3600)
     entry = _get_entry(entry_id)
     if str(entry.get("client_id")) != str(client_id):
@@ -541,6 +549,8 @@ def client_delete_entry(entry_id: str, token: str = None):
 @router.put("/client/knowledge-sheet")
 def client_edit_sheet(body: SheetBody, token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _sb().table("client_settings").update({"knowledge_sheet": body.sheet.strip()[:20000]}).eq("client_id", client_id).execute()
     return {"success": True}
 
@@ -548,6 +558,8 @@ def client_edit_sheet(body: SheetBody, token: str = None):
 @router.post("/client/knowledge/rebuild")
 def client_rebuild(token: str = None):
     client_id = _require_client(token)
+    from security import require_client_can_edit
+    require_client_can_edit(client_id)   # v2.9.1 trial lock
     _rate_limit("client-change:" + client_id, limit=40, window_seconds=3600)
     sheet = rebuild_client_sheet(client_id)
     return {"success": True, "sheet": sheet}

@@ -80,6 +80,30 @@ def is_admin(x_admin_token: Optional[str]) -> bool:
 
 
 # --------------------------------------------
+# Trial lock (v2.9.1): trial dashboards are view-only.
+# eMart IT trains the chatbot from the client's documents; editing unlocks
+# when the account is paid (Admin -> Payment received - activate).
+# --------------------------------------------
+LOCK_MESSAGE = ("Your free trial is view-only: eMart IT sets up and trains your chatbot for you. "
+                "Editing unlocks as soon as your plan is active. See AI Account for the plans.")
+
+
+def editing_locked(client_id: str) -> bool:
+    from database import get_supabase_client
+    res = get_supabase_client().table("clients").select("*").eq("id", str(client_id)).execute()
+    row = res.data[0] if res.data else {}
+    return (row.get("account_type") or "paid") != "paid"
+
+
+def require_client_can_edit(client_id: str, x_admin_token: Optional[str] = None):
+    """Admin can always edit. A client can edit only when their account is paid."""
+    if is_admin(x_admin_token):
+        return
+    if editing_locked(client_id):
+        raise HTTPException(status_code=403, detail=LOCK_MESSAGE)
+
+
+# --------------------------------------------
 # Rate limits (in memory; the backend runs as one copy on Railway)
 # --------------------------------------------
 import time as _time

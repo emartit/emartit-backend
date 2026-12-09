@@ -10,9 +10,10 @@ import hashlib
 import secrets as secrets_module
 from ai_client import AIError
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
-                      require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
+                      require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access,
+                      require_client_can_edit, rate_ok)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.9.0")
+app = FastAPI(title="eMart IT Chatbot API", version="2.9.1")
 
 # ============================================
 # v2.9.0 SECURITY LAYERS
@@ -287,7 +288,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.9.0"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.9.1"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -337,6 +338,8 @@ def _is_new_conversation(history) -> bool:
         if role == "user":
             return False
     return True
+
+TRIAL_MAX_MESSAGES_PER_CHAT = 20   # v2.9.1: visitor messages per chat during a free trial
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
@@ -414,6 +417,20 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                 }).eq("id", request.client_id).execute()
                 if trial_used + 1 == trial_limit - 1:
                     background_tasks.add_task(notify_ghl_trial_warning, client_data)
+        if account_type == "trial":
+            # v2.9.1: protect the AI bill during free trials
+            if is_preview and not rate_ok(f"trial-preview:{request.client_id}", 60, 86400):
+                return ChatResponse(reply="You've reached today's limit for test chats during the free trial. It resets tomorrow.",
+                                    success=False, session_id=session_id)
+            if not is_new:
+                try:
+                    sent = supabase.table("conversations").select("id", count="exact").eq("client_id", request.client_id)\
+                        .eq("session_id", session_id).eq("role", "user").execute()
+                    if (sent.count or 0) >= TRIAL_MAX_MESSAGES_PER_CHAT:
+                        return ChatResponse(reply="This chat has reached its message limit. Please start a new chat, or contact the business directly.",
+                                            success=False, session_id=session_id)
+                except Exception as e:
+                    print(f"Trial message count (non-fatal): {e}")
         from chat_handler import handle_chat
         reply = await handle_chat(
             client_id=request.client_id,
@@ -582,6 +599,7 @@ def list_clients(x_admin_token: str = None):
 @app.post("/clients/settings")
 def save_client_settings(settings: ClientSettings, token: str = None, x_admin_token: str = None):
     require_client_or_admin(settings.client_id, token, x_admin_token)
+    require_client_can_edit(settings.client_id, x_admin_token)   # v2.9.1 trial lock
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -664,8 +682,13 @@ def get_trial_status(client_id: str, token: str = None, x_admin_token: str = Non
             else:
                 days_remaining = 0
                 hours_remaining = 0
+        # v2.9.1: a trial whose time or chats are used up is shown as ended straight away
+        # (the database is updated the next time a visitor chats).
+        if account_type == "trial" and ((hours_remaining == 0 and trial_end) or (trial_used or 0) >= (trial_limit or 10)):
+            account_type = "expired"
         return {
             "account_type": account_type,
+            "editing_locked": account_type != "paid",
             "trial_end": trial_end,
             "days_remaining": days_remaining,
             "hours_remaining": hours_remaining,
@@ -1078,6 +1101,7 @@ def admin_get_leads(client_id: str, x_admin_token: str = None):
 @app.post("/clients/offline-settings")
 def save_offline_settings(data: OfflineSettings, token: str = None, x_admin_token: str = None):
     require_client_or_admin(data.client_id, token, x_admin_token)
+    require_client_can_edit(data.client_id, x_admin_token)   # v2.9.1 trial lock
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -1106,6 +1130,7 @@ def save_offline_settings(data: OfflineSettings, token: str = None, x_admin_toke
 @app.post("/clients/upload-avatar")
 async def upload_avatar(client_id: str, request: Request, token: str = None, x_admin_token: str = None):
     require_client_or_admin(client_id, token, x_admin_token)
+    require_client_can_edit(client_id, x_admin_token)   # v2.9.1 trial lock
     try:
         from database import get_supabase_client
         import base64
