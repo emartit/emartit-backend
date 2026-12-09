@@ -13,7 +13,7 @@ from security import (hash_password, verify_password, needs_upgrade, require_adm
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access,
                       require_client_can_edit, rate_ok)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.9.1")
+app = FastAPI(title="eMart IT Chatbot API", version="2.9.2")
 
 # ============================================
 # v2.9.0 SECURITY LAYERS
@@ -288,7 +288,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.9.1"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.9.2"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -378,6 +378,16 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         if not is_active:
             return ChatResponse(
                 reply="This chatbot is currently inactive. Please contact the business directly.",
+                success=False,
+                session_id=session_id
+            )
+        # v2.9.2: an ended trial never uses AI, even if the account was switched back on.
+        # To give more time use "extend trial" in admin; to go live, activate a paid plan.
+        if account_type == "expired":
+            return ChatResponse(
+                reply=("Your free trial has ended, so test chats are paused. Choose a plan in AI Account to switch your chatbot back on."
+                       if is_preview else
+                       "Our chat assistant is currently unavailable. Please contact the business directly."),
                 success=False,
                 session_id=session_id
             )
