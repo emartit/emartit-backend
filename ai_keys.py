@@ -83,6 +83,9 @@ class KeyBody(BaseModel):
 
 class RequestBody(BaseModel):
     plan: str                            # "own_key" (Plan A) or "pay_per_use" (Plan B)
+    website_choice: Optional[str] = None # v2.9.4: "locked" (with domains) or "any" (with consent)
+    domains: str = ""
+    consent: bool = False
 
 
 class PlanBody(BaseModel):
@@ -210,6 +213,15 @@ def _save_request(row: dict, plan: str, source: str) -> bool:
     return True
 
 
+def _website(client_id: str) -> dict:
+    try:
+        from security import website_info
+        return website_info(client_id)
+    except Exception as e:
+        print(f"Website info (non-fatal): {e}")
+        return {"domains": [], "choice": None}
+
+
 def _status(client_id: str) -> dict:
     row = _client_row(client_id)
     key = _key_row(client_id)
@@ -237,6 +249,7 @@ def _status(client_id: str) -> dict:
         # Plan A client whose chatbot can't answer right now
         "needs_attention": own and not (connected and status == "ok"),
         "editing_locked": (row.get("account_type") or "paid") != "paid",
+        "website": _website(client_id),
         "pricing": pricing(),
         "chats_this_month": _chats_this_month(client_id),
         "request": ({
@@ -360,6 +373,17 @@ def request_upgrade(client_id: str, body: RequestBody,
         raise HTTPException(status_code=400, detail="You are already on Plan A.")
     if plan == "pay_per_use" and row.get("account_type") == "paid":
         raise HTTPException(status_code=400, detail="You are already on a paid plan.")
+    # v2.9.4: before a paid plan, the client chooses where the chatbot may answer
+    from security import save_website_choice, is_admin as _is_admin
+    if body.website_choice or not _is_admin(x_admin_token):
+        choice = (body.website_choice or "").strip()
+        if choice not in ("locked", "any"):
+            raise HTTPException(status_code=400, detail="Please choose where your chatbot may answer.")
+        try:
+            save_website_choice(client_id, body.domains if choice == "locked" else "", choice == "any", body.consent,
+                                "admin" if _is_admin(x_admin_token) else "client", require_choice=True)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     _save_request(row, plan, "button")
     return {"success": True, **_status(client_id)}
 
@@ -390,6 +414,8 @@ def approve_upgrade(client_id: str, x_admin_token: Optional[str] = Header(None))
     result = _status(client_id)
     if result["needs_attention"]:
         result["warning"] = "Activated. This Plan A client has no working key yet, so the chatbot can't answer until a key is connected."
+    elif not (result.get("website") or {}).get("choice"):
+        result["warning"] = "Activated. Note: this client hasn't chosen a website lock yet, so the chatbot works on any website. Ask them to set it in Embed Code."
     return {"success": True, **result}
 
 

@@ -104,6 +104,110 @@ def require_client_can_edit(client_id: str, x_admin_token: Optional[str] = None)
 
 
 # --------------------------------------------
+# Website lock (v2.9.3): a chatbot answers only on the client's own website(s).
+# Empty list = allowed everywhere (so existing installs keep working).
+# --------------------------------------------
+ALWAYS_ALLOWED_HOSTS = ("emartit.github.io", "emartit.com")   # eMart IT test page, dashboard, own sites
+_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def clean_domains(raw) -> list:
+    """'https://www.MyBakery.com/contact, shop.mybakery.com' -> ['mybakery.com', 'shop.mybakery.com']"""
+    items = raw if isinstance(raw, list) else re.split(r"[\s,;]+", str(raw or ""))
+    out = []
+    for item in items:
+        d = (item or "").strip().lower()
+        if not d:
+            continue
+        d = re.sub(r"^[a-z]+://", "", d).split("/")[0].split("?")[0].split("#")[0].split(":")[0].strip(".")
+        if d.startswith("www."):
+            d = d[4:]
+        if not _DOMAIN_RE.match(d):
+            raise ValueError(f"\"{item.strip()}\" doesn't look like a website address (example: mybakery.com).")
+        if d not in out:
+            out.append(d)
+    if len(out) > 10:
+        raise ValueError("Up to 10 websites can be added.")
+    return out
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def website_allowed(allowed_domains, origin: Optional[str]) -> bool:
+    """True if a chat coming from this website (the browser's Origin) may be answered."""
+    try:
+        domains = clean_domains(allowed_domains)
+    except ValueError:
+        domains = []
+    if not domains:
+        return True
+    if not origin:
+        return True          # not sent by a browser page (cannot be checked)
+    host = re.sub(r"^[a-z]+://", "", origin.strip().lower()).split("/")[0].split(":")[0]
+    if not host or host == "null":
+        return False
+    if any(_host_matches(host, d) for d in ALWAYS_ALLOWED_HOSTS):
+        return True
+    return any(_host_matches(host, d) for d in domains)
+
+
+CONSENT_REQUIRED_TEXT = ("Please tick the box to confirm that anyone who copies your chatbot code can use it, "
+                         "and that those chats are charged to you.")
+CHOICE_REQUIRED_TEXT = "Please add your website, or choose to let your chatbot work on any website."
+
+
+def save_website_choice(client_id: str, domains_raw, any_website: bool, consent: bool,
+                        who: str, require_choice: bool) -> dict:
+    """v2.9.4: paid chatbots must either be locked to the client's website(s),
+    or the client must accept (recorded) that it works on any website.
+    Raises ValueError with a plain-English message."""
+    domains = clean_domains(domains_raw)
+    if domains:
+        choice = "locked"
+    elif any_website:
+        if not consent:
+            raise ValueError(CONSENT_REQUIRED_TEXT)
+        choice = "any"
+    else:
+        if require_choice:
+            raise ValueError(CHOICE_REQUIRED_TEXT)
+        choice = None
+    from database import get_supabase_client
+    sb = get_supabase_client()
+    value = ", ".join(domains) or None
+    existing = sb.table("client_settings").select("client_id").eq("client_id", str(client_id)).execute()
+    if existing.data:
+        sb.table("client_settings").update({"allowed_domains": value}).eq("client_id", str(client_id)).execute()
+    else:
+        sb.table("client_settings").insert({"client_id": str(client_id), "allowed_domains": value}).execute()
+    sb.table("clients").update({
+        "website_choice": choice,
+        "website_consent_at": datetime.now(timezone.utc).isoformat() if choice else None,
+        "website_consent_by": who if choice else None,
+    }).eq("id", str(client_id)).execute()
+    return {"domains": domains, "choice": choice}
+
+
+def website_info(client_id: str) -> dict:
+    from database import get_supabase_client
+    sb = get_supabase_client()
+    st = sb.table("client_settings").select("*").eq("client_id", str(client_id)).execute()
+    raw = (st.data[0] if st.data else {}).get("allowed_domains") or ""
+    try:
+        domains = clean_domains(raw)
+    except ValueError:
+        domains = []
+    c = sb.table("clients").select("*").eq("id", str(client_id)).execute()
+    row = c.data[0] if c.data else {}
+    choice = row.get("website_choice") or ("locked" if domains else None)
+    return {"domains": domains, "choice": choice,
+            "consent_at": row.get("website_consent_at"), "consent_by": row.get("website_consent_by"),
+            "account_type": row.get("account_type") or "paid"}
+
+
+# --------------------------------------------
 # Rate limits (in memory; the backend runs as one copy on Railway)
 # --------------------------------------------
 import time as _time

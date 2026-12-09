@@ -13,7 +13,7 @@ from security import (hash_password, verify_password, needs_upgrade, require_adm
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access,
                       require_client_can_edit, rate_ok)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.9.2")
+app = FastAPI(title="eMart IT Chatbot API", version="2.9.4")
 
 # ============================================
 # v2.9.0 SECURITY LAYERS
@@ -288,7 +288,7 @@ PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.9.2"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.9.4"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -342,7 +342,7 @@ def _is_new_conversation(history) -> bool:
 TRIAL_MAX_MESSAGES_PER_CHAT = 20   # v2.9.1: visitor messages per chat during a free trial
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
+async def chat(request: ChatRequest, background_tasks: BackgroundTasks, http_request: Request):
     # A client ID is always a UUID. Anything else (e.g. "demo") is simply not found.
     try:
         uuid.UUID(str(request.client_id))
@@ -381,6 +381,21 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                 success=False,
                 session_id=session_id
             )
+        # v2.9.3 website lock: answer only on the client's own website(s), if they set any
+        if not is_preview:
+            try:
+                st = supabase.table("client_settings").select("*").eq("client_id", request.client_id).execute()
+                allowed = (st.data[0] if st.data else {}).get("allowed_domains")
+            except Exception:
+                allowed = None
+            from security import website_allowed
+            if not website_allowed(allowed, http_request.headers.get("origin")):
+                print(f"Website lock: client {request.client_id} called from {http_request.headers.get('origin')}")
+                return ChatResponse(
+                    reply="This chat assistant isn't enabled on this website.",
+                    success=False,
+                    session_id=session_id
+                )
         # v2.9.2: an ended trial never uses AI, even if the account was switched back on.
         # To give more time use "extend trial" in admin; to go live, activate a paid plan.
         if account_type == "expired":
@@ -667,6 +682,35 @@ def get_client_settings(client_id: str, token: str = None, x_admin_token: str = 
     client = supabase.table("clients").select("*").eq("id", client_id).execute()
     return {"settings": settings, "client": client.data[0] if client.data else {}}
 
+class AllowedDomains(BaseModel):
+    domains: str = ""
+    any_website: bool = False     # v2.9.4: paid clients may choose "any website" ...
+    consent: bool = False         # ... only with this explicit, recorded consent
+
+
+@app.get("/clients/{client_id}/allowed-domains")
+def get_allowed_domains(client_id: str, token: str = None, x_admin_token: str = None):
+    require_client_or_admin(client_id, token, x_admin_token)
+    from security import website_info
+    return website_info(client_id)
+
+
+@app.post("/clients/{client_id}/allowed-domains")
+def save_allowed_domains(client_id: str, body: AllowedDomains, token: str = None, x_admin_token: str = None):
+    """Websites where this chatbot may answer. Open during the trial too (it's a safety setting).
+    v2.9.4: a PAID chatbot must be locked to website(s) or have recorded 'any website' consent."""
+    require_client_or_admin(client_id, token, x_admin_token)
+    from security import save_website_choice, website_info
+    info = website_info(client_id)
+    try:
+        result = save_website_choice(client_id, body.domains, body.any_website, body.consent,
+                                     "admin" if is_admin(x_admin_token) else "client",
+                                     require_choice=(info["account_type"] == "paid"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **website_info(client_id)}
+
+
 @app.get("/clients/{client_id}/trial-status")
 def get_trial_status(client_id: str, token: str = None, x_admin_token: str = None):
     require_client_or_admin(client_id, token, x_admin_token)   # v2.9.0: sign-in required
@@ -827,6 +871,7 @@ def admin_get_all_clients(x_admin_token: str = None):
                 "plan_request": client.get("plan_request") or "",
                 "plan_request_fee": client.get("plan_request_fee"),
                 "plan_request_at": client.get("plan_request_at"),
+                "website_choice": client.get("website_choice") or "",
                 "trial_end": client.get("trial_end", None),
                 "trial_conversation_limit": client.get("trial_conversation_limit", 10),
                 "trial_conversations_used": client.get("trial_conversations_used", 0),
