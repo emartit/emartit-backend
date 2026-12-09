@@ -53,9 +53,54 @@ def needs_upgrade(stored: str) -> bool:
 # Access checks
 # --------------------------------------------
 
+def _admin_password() -> str:
+    """The admin password comes ONLY from the Railway variable ADMIN_PASSWORD.
+    There is no fallback: if it is missing, nobody can sign in as admin."""
+    return (os.environ.get("ADMIN_PASSWORD") or "").strip()
+
+
+def check_admin_password(password: Optional[str]) -> bool:
+    expected = _admin_password()
+    return bool(expected) and bool(password) and hmac.compare_digest(str(password), expected)
+
+
+def admin_token_value() -> Optional[str]:
+    """The admin sign-in token. Derived from the password, so the token never
+    contains the password itself. Changing ADMIN_PASSWORD signs every admin out."""
+    pw = _admin_password()
+    if not pw:
+        return None
+    import hashlib as _h
+    return "adm_" + _h.sha256(("emartit-admin-v2:" + pw).encode()).hexdigest()
+
+
 def is_admin(x_admin_token: Optional[str]) -> bool:
-    expected = "admin_" + os.environ.get("ADMIN_PASSWORD", "ematity2024")
-    return bool(x_admin_token) and hmac.compare_digest(x_admin_token, expected)
+    expected = admin_token_value()
+    return bool(expected) and bool(x_admin_token) and hmac.compare_digest(str(x_admin_token), expected)
+
+
+# --------------------------------------------
+# Rate limits (in memory; the backend runs as one copy on Railway)
+# --------------------------------------------
+import time as _time
+from collections import deque as _deque
+_RATE = {}
+
+
+def rate_ok(key: str, limit: int, seconds: int) -> bool:
+    """True if this action is allowed. Remembers the times of recent actions per key."""
+    now = _time.time()
+    q = _RATE.get(key)
+    if q is None:
+        if len(_RATE) > 50000:          # safety: never let memory grow without limit
+            _RATE.clear()
+        q = _RATE[key] = _deque()
+    while q and q[0] <= now - seconds:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
 
 
 def require_admin(x_admin_token: Optional[str]):

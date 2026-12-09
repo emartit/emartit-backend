@@ -340,8 +340,8 @@ def _client(token: Optional[str]) -> str:
 
 
 def _admin(x_admin_token: Optional[str]):
-    expected = "admin_" + os.environ.get("ADMIN_PASSWORD", "ematity2024")
-    if not x_admin_token or x_admin_token != expected:
+    from security import is_admin
+    if not is_admin(x_admin_token):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 

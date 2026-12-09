@@ -107,8 +107,8 @@ def _require_client(token: Optional[str]) -> str:
 
 
 def _require_admin(x_admin_token: Optional[str]):
-    expected = "admin_" + os.environ.get("ADMIN_PASSWORD", "ematity2024")
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, expected):
+    from security import is_admin
+    if not is_admin(x_admin_token):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 

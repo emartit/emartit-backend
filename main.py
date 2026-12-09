@@ -12,7 +12,89 @@ from ai_client import AIError
 from security import (hash_password, verify_password, needs_upgrade, require_admin,
                       require_client_or_admin, is_admin, mask_contact_fields, mask_text, log_admin_access)
 
-app = FastAPI(title="eMart IT Chatbot API", version="2.8.3")
+app = FastAPI(title="eMart IT Chatbot API", version="2.9.0")
+
+# ============================================
+# v2.9.0 SECURITY LAYERS
+# 1) Sign-in tokens travel in request headers (X-Client-Token / X-Admin-Token),
+#    never in the web address, so they don't appear in Railway's logs.
+#    Endpoints still read them as before: this layer passes them on internally.
+# 2) Rate limits per visitor (IP address), so nobody can run up the AI bill
+#    or guess passwords.
+# ============================================
+from urllib.parse import parse_qsl, urlencode
+import json as _json
+
+RATE_RULES = [
+    # (method, path test, [(max requests, per seconds)], polite chat-style answer?)
+    ("POST", lambda p: p == "/chat", [(20, 60), (300, 86400)], True),
+    ("POST", lambda p: p == "/demo/chat", [(20, 60), (100, 86400)], False),
+    ("POST", lambda p: p == "/demo/start", [(5, 3600)], False),
+    ("POST", lambda p: p == "/demo/check-email", [(30, 3600)], False),
+    ("POST", lambda p: p == "/requests/incoming", [(5, 3600)], False),
+    ("POST", lambda p: p == "/auth/login", [(10, 900)], False),
+    ("POST", lambda p: p == "/admin/login", [(5, 900)], False),
+    ("POST", lambda p: p == "/auth/forgot-password", [(5, 3600)], False),
+    ("POST", lambda p: p == "/auth/reset-password", [(10, 3600)], False),
+    ("POST", lambda p: p.startswith("/ai-account/") and p.endswith("/connect"), [(10, 3600)], False),
+]
+
+
+def _client_ip(scope) -> str:
+    for k, v in scope.get("headers", []):
+        if k == b"x-forwarded-for":
+            return v.decode(errors="ignore").split(",")[0].strip()
+    c = scope.get("client")
+    return c[0] if c else "unknown"
+
+
+class SecurityLayer:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        method, path = scope.get("method", ""), scope.get("path", "")
+        # --- rate limits ---
+        if method != "OPTIONS":
+            from security import rate_ok
+            ip = _client_ip(scope)
+            for i, (m, test, windows, chat_style) in enumerate(RATE_RULES):
+                if m == method and test(path):
+                    for limit, seconds in windows:
+                        if not rate_ok(f"r{i}:{seconds}:{ip}", limit, seconds):
+                            print(f"Rate limit hit: {method} {path} from {ip}")
+                            if chat_style:
+                                body = {"reply": "You're sending messages very quickly. Please wait a moment and try again.",
+                                        "success": False, "session_id": ""}
+                                status = 200
+                            else:
+                                body = {"detail": "Too many attempts. Please wait a few minutes and try again."}
+                                status = 429
+                            raw = _json.dumps(body).encode()
+                            await send({"type": "http.response.start", "status": status,
+                                        "headers": [(b"content-type", b"application/json"),
+                                                    (b"content-length", str(len(raw)).encode())]})
+                            await send({"type": "http.response.body", "body": raw})
+                            return
+                    break
+        # --- header tokens -> internal query values ---
+        headers = {k.decode().lower(): v.decode(errors="ignore") for k, v in scope.get("headers", [])}
+        q = parse_qsl(scope.get("query_string", b"").decode(errors="ignore"), keep_blank_values=True)
+        names = {k for k, _ in q}
+        extra = []
+        if headers.get("x-client-token") and "token" not in names:
+            extra.append(("token", headers["x-client-token"]))
+        if headers.get("x-admin-token") and "x_admin_token" not in names:
+            extra.append(("x_admin_token", headers["x-admin-token"]))
+        if extra:
+            scope = dict(scope)
+            scope["query_string"] = urlencode(q + extra).encode()
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(SecurityLayer)
 
 app.add_middleware(
     CORSMiddleware,
@@ -197,13 +279,15 @@ class EmailStatus(BaseModel):
     email: str
     status: str
 
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "ematity2024")
+# Admin password: ONLY from the Railway variable ADMIN_PASSWORD (no fallback in the code).
+if not (os.environ.get("ADMIN_PASSWORD") or "").strip():
+    print("WARNING: ADMIN_PASSWORD is not set in Railway. Admin sign-in is disabled until it is added.")
 # Link sent in "trial ending / ended / approved" emails. Set PAYMENT_LINK in Railway to change it.
 PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "https://www.emartit.com/subscribe")
 
 @app.get("/")
 def root():
-    return {"status": "eMart IT Chatbot API is running", "version": "2.8.3"}
+    return {"status": "eMart IT Chatbot API is running", "version": "2.9.0"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -261,6 +345,13 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         uuid.UUID(str(request.client_id))
     except ValueError:
         raise HTTPException(status_code=404, detail="This chatbot is not set up yet.")
+    # Per-chatbot limit (on top of the per-visitor limit): protects the AI bill
+    # if one chatbot is flooded from many places at once.
+    from security import rate_ok
+    if not rate_ok(f"chat-client:{request.client_id}", 600, 3600):
+        print(f"Per-chatbot rate limit hit for client {request.client_id}")
+        return ChatResponse(reply="This chatbot is very busy right now. Please try again in a few minutes.",
+                            success=False, session_id=(request.session_id or "").strip()[:64] or str(uuid.uuid4()))
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -355,9 +446,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
 
 @app.get("/admin/analytics")
 def admin_analytics(x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -400,7 +489,8 @@ def admin_analytics(x_admin_token: str = None):
 
 
 @app.get("/analytics/{client_id}")
-def client_analytics(client_id: str):
+def client_analytics(client_id: str, token: str = None, x_admin_token: str = None):
+    require_client_or_admin(client_id, token, x_admin_token)   # v2.9.0: sign-in required
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -510,7 +600,8 @@ def save_client_settings(settings: ClientSettings, token: str = None, x_admin_to
         raise HTTPException(status_code=500, detail="Could not save the settings.")
 
 @app.get("/clients/{client_id}/usage")
-def get_usage(client_id: str):
+def get_usage(client_id: str, token: str = None, x_admin_token: str = None):
+    require_client_or_admin(client_id, token, x_admin_token)   # v2.9.0: sign-in required
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -549,7 +640,8 @@ def get_client_settings(client_id: str, token: str = None, x_admin_token: str = 
     return {"settings": settings, "client": client.data[0] if client.data else {}}
 
 @app.get("/clients/{client_id}/trial-status")
-def get_trial_status(client_id: str):
+def get_trial_status(client_id: str, token: str = None, x_admin_token: str = None):
+    require_client_or_admin(client_id, token, x_admin_token)   # v2.9.0: sign-in required
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -671,16 +763,15 @@ def login_client(data: ClientLogin):
 async def admin_login(request: Request):
     data = await request.json()
     password = data.get("password", "")
-    if password != ADMIN_PASSWORD:
+    from security import check_admin_password, admin_token_value
+    if not check_admin_password(password):
         raise HTTPException(status_code=401, detail="Invalid admin password")
-    return {"success": True, "token": "admin_" + ADMIN_PASSWORD}
+    return {"success": True, "token": admin_token_value()}
 
 @app.get("/admin/clients")
 def admin_get_all_clients(x_admin_token: str = None):
     from database import get_supabase_client
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         supabase = get_supabase_client()
         clients = supabase.table("clients").select("*").execute()
@@ -717,9 +808,7 @@ def admin_get_all_clients(x_admin_token: str = None):
 
 @app.get("/admin/billing")
 def admin_billing_summary(x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -761,9 +850,7 @@ def admin_billing_summary(x_admin_token: str = None):
 
 @app.post("/admin/clients/{client_id}/toggle")
 def admin_toggle_client(client_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -779,9 +866,7 @@ def admin_toggle_client(client_id: str, x_admin_token: str = None):
 
 @app.get("/admin/clients/{client_id}/conversations")
 def admin_view_conversations(client_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -798,9 +883,7 @@ def admin_view_conversations(client_id: str, x_admin_token: str = None):
 
 @app.get("/admin/billing/export")
 def admin_export_csv(x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         from fastapi.responses import StreamingResponse
@@ -845,9 +928,7 @@ async def notify_ghl(payload: GHLPayload, x_admin_token: str = None):
 
 @app.delete("/admin/clients/{client_id}")
 def admin_delete_client(client_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -870,9 +951,7 @@ def admin_delete_client(client_id: str, x_admin_token: str = None):
 
 @app.post("/admin/check-duplicate-trial")
 def check_duplicate_trial(data: TrialCheck, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -900,9 +979,7 @@ def check_duplicate_trial(data: TrialCheck, x_admin_token: str = None):
 
 @app.post("/admin/convert-to-paid/{client_id}")
 def convert_to_paid(client_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -918,9 +995,7 @@ def convert_to_paid(client_id: str, x_admin_token: str = None):
 
 @app.post("/admin/set-trial/{client_id}")
 def set_trial(client_id: str, data: TrialSetup, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -991,9 +1066,7 @@ async def capture_lead(data: LeadCapture):
 
 @app.get("/admin/leads/{client_id}")
 def admin_get_leads(client_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -1167,9 +1240,7 @@ def set_email_status(data: EmailStatus, key: str = ""):
 
 @app.get("/admin/requests")
 def get_all_requests(x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -1189,9 +1260,7 @@ def _attach_knowledge(request_id: str, client_id: str, background_tasks: Backgro
 
 @app.post("/admin/requests/{request_id}/approve")
 async def approve_request(request_id: str, background_tasks: BackgroundTasks, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         import secrets
@@ -1329,9 +1398,7 @@ async def approve_request(request_id: str, background_tasks: BackgroundTasks, x_
 
 @app.post("/admin/requests/{request_id}/reject")
 def reject_request(request_id: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
@@ -1342,9 +1409,7 @@ def reject_request(request_id: str, x_admin_token: str = None):
 
 @app.post("/admin/requests/{request_id}/set-type")
 def set_request_type(request_id: str, request_type: str, x_admin_token: str = None):
-    expected = "admin_" + ADMIN_PASSWORD
-    if not x_admin_token or x_admin_token != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_admin(x_admin_token)
     try:
         from database import get_supabase_client
         supabase = get_supabase_client()
